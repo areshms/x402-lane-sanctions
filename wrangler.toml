@@ -1,0 +1,11 @@
+name = 'x402-sanctions-check'
+main = 'worker/src/index.js'
+compatibility_date = '2024-09-23'
+account_id = 'd18566c2451b79e9d2f44e6403bbf193'
+workers_dev = true
+
+# KV namespace for caching sanctions list + JWT tokens
+# Created via: npx wrangler kv namespace create CACHE_KV
+kv_namespaces = [
+  { binding = 'CACHE_KV', id = 'bf3448902bc941e0ae5a0b686270010b' },
+]
