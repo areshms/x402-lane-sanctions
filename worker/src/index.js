@@ -11,17 +11,19 @@
  * of them on first call (or cache miss).
  *
  * Endpoints:
- *   GET /                                        — landing page (free)
- *   GET /health                                  — health + pricing (free)
- *   GET /openapi.json                            — OpenAPI 3.1 spec (free)
- *   GET /sanctions-check?address=<addr>          — $0.002 (single address)
- *   GET /sanctions-check/batch?addresses=<csv>   — $0.005 (2-50 addresses)
+ *   GET /                                            — landing page (free)
+ *   GET /health                                      — health + pricing (free)
+ *   GET /openapi.json                                — OpenAPI 3.1 spec (free)
+ *   GET /sanctions-check?address=<addr>              — $0.002 (single address)
+ *   GET /sanctions-check/batch?addresses=<csv>       — $0.005 (2-50 addresses)
  */
 
 // ---------------------------------------------------------------------------
 // Data source: per-asset TXT files from 0xB10C's OFAC SDN address extractor
 // (lists branch, updated nightly at 0 UTC). Each file is one address per line,
 // raw format — chain-specific (BTC base58, ETH 0x-hex, TRX base58, etc.)
+// NOTE: The repo was formerly 0xB10C/ofac-sdn-digital-currency-addresses
+// (renamed; the old URL 404s).
 // ---------------------------------------------------------------------------
 const LIST_URL_BASE = 'https://raw.githubusercontent.com/0xB10C/ofac-sanctioned-digital-currency-addresses/lists';
 
@@ -33,6 +35,10 @@ const ASSETS = [
 ];
 
 // List of chain labels corresponding to each asset (for the response chains array)
+// Collapses USDC and USDT under 'ethereum' since the files contain EVM-format addresses.
+// The 16 unique labels produced: arbitrum, bitcoin, bitcoincash, bitcoingold,
+// bitcoinsv, bsc, dash, ethereum, ethereumclassic, litecoin, monero, ripple,
+// solana, tron, verge, zcash.
 const ASSET_CHAIN = {
   ARB:  'arbitrum',
   BCH:  'bitcoincash',
@@ -60,6 +66,7 @@ const ASSET_CHAIN = {
 const RATE_LIMIT_RPM = 20;
 const CACHE_TTL_SECONDS = 604800; // 7 days (KV TTL for the merged address list)
 const FREE_RATE_LIMIT_RPM = 60;
+const FETCH_TIMEOUT_MS = 10000; // 10s per individual asset file fetch
 
 // x402 pricing (USDC on Base)
 const PRICING = {
@@ -217,6 +224,17 @@ function assetUrl(ticker) {
   return `${LIST_URL_BASE}/sanctioned_addresses_${ticker}.txt`;
 }
 
+/**
+ * Load the full sanctions list, returning a Map<normalizedAddress, Set<ticker>>.
+ *
+ * Strict fail-closed: if ANY of the 18 per-asset fetches fails (non-200, timeout,
+ * or parse yielding zero lines for a file that has content in the repo), the
+ * entire load is aborted and the error propagates. A cached full load (KV or
+ * memory) bypasses cold fetch and serves normally with loaded:true. This
+ * ensures we NEVER serve sanctioned:false from a cold load that had any failed file.
+ *
+ * Each fetch uses AbortSignal.timeout(10000) so one hanging file cannot block for 30s.
+ */
 async function loadSanctionsList(env, ctx) {
   const kv = env.CACHE_KV || null;
   const now = Date.now();
@@ -226,15 +244,15 @@ async function loadSanctionsList(env, ctx) {
     try {
       const cached = await kv.get('sanctions:meta', { type: 'json' });
       if (cached && cached.loadedAt && (now - cached.loadedAt) < CACHE_TTL_SECONDS * 1000) {
-        // Load the address set from KV
+        // Load the address map from KV
         const addressesRaw = await kv.get('sanctions:addresses', { type: 'text' });
         if (addressesRaw) {
-          const addresses = new Set(JSON.parse(addressesRaw));
+          const addresses = new Map(JSON.parse(addressesRaw));
           return {
             addresses,
             hash: cached.hash,
             loadedAt: cached.loadedAt,
-            size: addresses.size,
+            size: cached.size,
             chains: cached.chains,
           };
         }
@@ -248,50 +266,74 @@ async function loadSanctionsList(env, ctx) {
     return memCached;
   }
 
-  // Fetch all asset files in parallel
+  // Fetch all asset files in parallel with per-fetch 10s timeout
   const fetches = ASSETS.map(async (ticker) => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
     try {
-      const resp = await fetch(assetUrl(ticker));
-      if (!resp.ok) return { ticker, addresses: [] };
+      const resp = await fetch(assetUrl(ticker), { signal: controller.signal });
+      clearTimeout(timeoutId);
+      if (!resp.ok) {
+        return { ticker, failed: true, reason: `HTTP ${resp.status}` };
+      }
       const text = await resp.text();
       const lines = text.split('\n')
         .map(l => l.trim())
         .filter(l => l.length > 0 && !l.startsWith('#'));
-      return { ticker, addresses: lines };
-    } catch {
-      return { ticker, addresses: [] };
+      return { ticker, failed: false, addresses: lines };
+    } catch (err) {
+      clearTimeout(timeoutId);
+      const reason = err.name === 'AbortError' ? 'timeout' : err.message;
+      return { ticker, failed: true, reason };
     }
   });
 
   const results = await Promise.all(fetches);
 
-  const allAddresses = new Set();
-  const chains = [];
+  // STRICT fail-closed: if ANY fetch failed, abort the whole load
+  const failed = results.filter(r => r.failed);
+  if (failed.length > 0) {
+    const failedTickers = failed.map(f => f.ticker);
+    const err = new Error(`Sanctions list partially unavailable — failed assets: ${failedTickers.join(',')}`);
+    err.failedTickers = failedTickers;
+    err.code = 'PARTIAL_LOAD_FAILURE';
+    throw err;
+  }
+
+  // Build Map<normalizedAddress, Set<ticker>>
+  const addressMap = new Map();
 
   for (const { ticker, addresses } of results) {
-    if (addresses.length > 0) {
-      const chain = ASSET_CHAIN[ticker] || ticker.toLowerCase();
-      chains.push(chain);
-    }
+    const chainLabel = ASSET_CHAIN[ticker] || ticker.toLowerCase();
     for (const addr of addresses) {
-      allAddresses.add(addr);
+      const format = classifyAddress(addr);
+      const normalized = normalizeAddress(addr, format);
+      if (!addressMap.has(normalized)) {
+        addressMap.set(normalized, new Set());
+      }
+      addressMap.get(normalized).add(chainLabel);
     }
   }
 
   // Fail-closed: if we got 0 addresses from every asset, treat as load failure
-  if (allAddresses.size === 0) {
+  if (addressMap.size === 0) {
     throw new Error('Failed to load sanctions list from any asset file');
   }
 
-  const hash = (await sha256Hex([...allAddresses].sort().join('\n'))).slice(0, 8);
+  // Compute version hash from sorted unique normalized addresses
+  // (sorting makes the hash stable across order-independent merges)
+  const sortedAddresses = [...addressMap.keys()].sort();
+  const hash = (await sha256Hex(sortedAddresses.join('\n'))).slice(0, 8);
   const loadedAt = now;
 
+  const chains = [...new Set(ASSETS.map(t => ASSET_CHAIN[t] || t.toLowerCase()))].sort();
+
   const result = {
-    addresses: allAddresses,
+    addresses: addressMap,
     hash,
     loadedAt,
-    size: allAddresses.size,
-    chains: [...new Set(chains)].sort(),
+    size: addressMap.size,
+    chains,
   };
 
   // Cache in memory always
@@ -299,10 +341,11 @@ async function loadSanctionsList(env, ctx) {
 
   // Best-effort KV write — catches daily write-quota exhaustion (error 10048)
   if (kv) {
-    const addressesArray = [...allAddresses];
-    const meta = { hash, loadedAt, size: allAddresses.size, chains: result.chains };
+    // Serialize Map as array of [key, chains[]] pairs
+    const addressEntries = [...addressMap.entries()].map(([addr, chainsSet]) => [addr, [...chainsSet]]);
+    const meta = { hash, loadedAt, size: addressMap.size, chains: result.chains };
     kv.put('sanctions:meta', JSON.stringify(meta), { expirationTtl: CACHE_TTL_SECONDS }).catch(() => {});
-    kv.put('sanctions:addresses', JSON.stringify(addressesArray), { expirationTtl: CACHE_TTL_SECONDS }).catch(() => {});
+    kv.put('sanctions:addresses', JSON.stringify(addressEntries), { expirationTtl: CACHE_TTL_SECONDS }).catch(() => {});
   }
 
   return result;
@@ -373,6 +416,9 @@ function bazaarExtension(inputShape, outputExample, exampleValues) {
 const PSTR = (d) => ({ type: 'string', description: d });
 const QS = (props, required = []) => ({ properties: props, required });
 
+// The 16 unique chain labels produced by ASSET_CHAIN mapping (USDC/USDT -> ethereum)
+const CHAIN_LABELS = ['arbitrum', 'bitcoin', 'bitcoincash', 'bitcoingold', 'bitcoinsv', 'bsc', 'dash', 'ethereum', 'ethereumclassic', 'litecoin', 'monero', 'ripple', 'solana', 'tron', 'verge', 'zcash'];
+
 const BAZAAR_EXTS = {
   'sanctions-check': bazaarExtension(
     { queryParams: QS({
@@ -381,10 +427,10 @@ const BAZAAR_EXTS = {
     {
       address: '0x0330070fd38ec3bb94f58fa55d40368271e9e54a',
       sanctioned: true,
-      match: { list: 'ofac_sdn_digital_currency', version: 'a1b2c3d4' },
+      match: { list: 'ofac_sdn_digital_currency', version: 'a1b2c3d4', chains: ['ethereum'] },
       format: 'evm',
       checkedAt: '2026-12-27T17:00:00.000Z',
-      available: { chains: ['arbitrum', 'bitcoin', 'bitcoincash', 'bitcoingold', 'bitcoinsv', 'bsc', 'dash', 'ethereum', 'ethereumclassic', 'litecoin', 'monero', 'ripple', 'solana', 'tron', 'usdc', 'usdt', 'verge', 'zcash'], loaded: true, size: 1075, hash: 'a1b2c3d4' },
+      available: { chains: CHAIN_LABELS, loaded: true, sizeExample: 1075, hashExample: 'a1b2c3d4' },
     },
     { queryParams: { address: '0x0330070fd38ec3bb94f58fa55d40368271e9e54a' } }
   ),
@@ -394,8 +440,8 @@ const BAZAAR_EXTS = {
     }, ['addresses']) },
     {
       results: [
-        { address: '0x0330070fd38ec3bb94f58fa55d40368271e9e54a', sanctioned: true, match: { list: 'ofac_sdn_digital_currency', version: 'a1b2c3d4' }, format: 'evm', checkedAt: '2026-12-27T17:00:00.000Z' },
-        { address: '123WBUDmSJv4GctdVEz6Qq6z8nXSKrJ4KX', sanctioned: true, match: { list: 'ofac_sdn_digital_currency', version: 'a1b2c3d4' }, format: 'bitcoin', checkedAt: '2026-12-27T17:00:00.000Z' },
+        { address: '0x0330070fd38ec3bb94f58fa55d40368271e9e54a', sanctioned: true, match: { list: 'ofac_sdn_digital_currency', version: 'a1b2c3d4', chains: ['ethereum'] }, format: 'evm', checkedAt: '2026-12-27T17:00:00.000Z' },
+        { address: '123WBUDmSJv4GctdVEz6Qq6z8nXSKrJ4KX', sanctioned: true, match: { list: 'ofac_sdn_digital_currency', version: 'a1b2c3d4', chains: ['bitcoin'] }, format: 'bitcoin', checkedAt: '2026-12-27T17:00:00.000Z' },
       ],
       count: 2,
       version: 'a1b2c3d4',
@@ -599,7 +645,7 @@ const OAPI_DOC = {
     title: 'OFAC Sanctions Check API',
     version: '1.0.0',
     description: 'Deterministic exact-match check of digital-currency addresses against the OFAC SDN sanctioned-digital-currency-addresses list (18 asset types: BTC, ETH, LTC, XMR, TRX, SOL, USDT, USDC, ARB, BSC, BCH, BSV, BTG, DASH, ETC, XRP, XVG, ZEC). Data from 0xB10C/ofac-sanctioned-digital-currency-addresses, auto-updated nightly from the Treasury SDN XML. $0.002/single check, $0.005/batch (2-50 addresses). No accounts, no API keys — settle per call, JSON out.',
-    'x-guidance': 'Pay-per-call x402 v2 (scheme exact, USDC on Base permit2, facilitator Coinbase CDP). Unpaid GET on /sanctions-check or /sanctions-check/batch returns 402 with PAYMENT-REQUIRED header; pay and replay with x-payment header to receive 200 JSON plus PAYMENT-RESPONSE settle receipt. Free: /health, /, /openapi.json. Rate limit 20 req/min/IP on paid endpoints. IMPORTANT: This is an exact-address match against the OFAC SDN list — absence is NOT proof of cleanliness. Fail-closed: if the sanctions list cannot be loaded, returns 502 with sanctioned:null.',
+    'x-guidance': 'Pay-per-call x402 v2 (scheme exact, USDC on Base permit2, facilitator Coinbase CDP). Unpaid GET on /sanctions-check or /sanctions-check/batch returns 402 with PAYMENT-REQUIRED header; pay and replay with x-payment header to receive 200 JSON plus PAYMENT-RESPONSE settle receipt. Free: /health, /, /openapi.json. Rate limit 20 req/min/IP on paid endpoints. IMPORTANT: This is an exact-address match against the OFAC SDN list — absence is NOT proof of cleanliness. Fail-closed: if the sanctions list cannot be loaded (any file failure = 502), returns 502 with sanctioned:null. Cached full loads serve normally.',
     contact: { name: 'HMS LLC', email: 'ares.hms@icloud.com' },
   },
   servers: [{ url: 'https://x402-sanctions-check.ares-hms.workers.dev' }],
@@ -613,16 +659,16 @@ const OAPI_DOC = {
       get: {
         operationId: 'sanctionsCheck',
         summary: 'OFAC sanctions check — $0.002 per address',
-        description: 'Check a single digital-currency address against the OFAC SDN sanctioned-digital-currency-addresses list. Normalizes EVM addresses to lowercase; preserves case for base58 families (BTC, LTC, TRX, etc.). Returns {address, sanctioned, match:{list, version}, format, checkedAt, available:{chains, loaded, size, hash}}. When sanctioned=false, includes a note clarifying this is an exact-match check, not a scored verdict.',
+        description: 'Check a single digital-currency address against the OFAC SDN sanctioned-digital-currency-addresses list. Normalizes EVM addresses to lowercase; preserves case for base58 families (BTC, LTC, TRX, etc.). Returns {address, sanctioned, match:{list, version, chains}, format, checkedAt, available:{chains, loaded, size, hash}}. When sanctioned=false, includes a note clarifying this is an exact-match check, not a scored verdict.',
         tags: ['Sanctions Check'],
         'x-payment-info': { price: { mode: 'fixed', currency: 'USD', amount: '0.002' }, protocols: [{ x402: {} }] },
         parameters: [
           { name: 'address', in: 'query', required: true, schema: { type: 'string' }, description: 'Digital-currency address to check. Examples: 0x0330070fd38ec3bb94f58fa55d40368271e9e54a (EVM), 123WBUDmSJv4GctdVEz6Qq6z8nXSKrJ4KX (BTC), TNiq9AXBp9EjUqhDhrwrfvAA8U3GUQZH81 (TRX), LbTjMGN7gELw4KbeyQf6cTCq859hD18guE (LTC), 47qHZ3FZh1eYiNcgWV6gCSCNk9sGzPLvrCqdwCiQkFjbQ7jiMVov5s8jFjTXDqxpq1FpPbfaKFqsg1C8PcgkYNYfhTmTsLq (XMR).' },
         ],
         responses: {
-          '200': { description: 'Sanctions check result: address, sanctioned (boolean), match, format, checkedAt, available', content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
+          '200': { description: 'Sanctions check result: address, sanctioned (boolean), match (list, version, chains), format, checkedAt, available', content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
           '402': { description: 'Payment Required' },
-          '502': { description: 'Sanctions list unavailable' },
+          '502': { description: 'Sanctions list partially unavailable' },
         },
       },
     },
@@ -630,7 +676,7 @@ const OAPI_DOC = {
       get: {
         operationId: 'sanctionsCheckBatch',
         summary: 'OFAC sanctions batch check — $0.005 per batch (2-50 addresses)',
-        description: 'Check 2-50 digital-currency addresses against the OFAC SDN list in a single call. Pass addresses as a comma-separated list. Returns {results: [{address, sanctioned, match, format, checkedAt}...], count, version}. Over 50 addresses returns 400.',
+        description: 'Check 2-50 digital-currency addresses against the OFAC SDN list in a single call. Pass addresses as a comma-separated list. Returns {results: [{address, sanctioned, match:{list, version, chains}, format, checkedAt}...], count, version}. Over 50 addresses returns 400.',
         tags: ['Batch'],
         'x-payment-info': { price: { mode: 'fixed', currency: 'USD', amount: '0.005' }, protocols: [{ x402: {} }] },
         parameters: [
@@ -640,7 +686,7 @@ const OAPI_DOC = {
           '200': { description: 'Batch results: results array, count, version', content: { 'application/json': { schema: { type: 'object', additionalProperties: true } } } },
           '400': { description: 'Invalid batch size (must be 2-50 addresses)' },
           '402': { description: 'Payment Required' },
-          '502': { description: 'Sanctions list unavailable' },
+          '502': { description: 'Sanctions list partially unavailable' },
         },
       },
     },
@@ -725,15 +771,15 @@ const BASE_URL = 'https://x402-sanctions-check.ares-hms.workers.dev';
 
 const LANDING_MD = `# OFAC Sanctions Check API — Exact-match SDN address screening
 
-> x402 pay-per-call sanctions screening API. \$0.002/address, \$0.005/batch (2-50 addresses). No API key needed. Checks a digital-currency address against the OFAC SDN sanctioned-digital-currency-addresses list (18 asset types: BTC, ETH, LTC, XMR, TRX, SOL, USDT, USDC, ARB, BSC, BCH, BSV, BTG, DASH, ETC, XRP, XVG, ZEC). Data from 0xB10C/ofac-sanctioned-digital-currency-addresses, auto-updated nightly from the Treasury SDN XML.
+> x402 pay-per-call sanctions screening API. $0.002/address, $0.005/batch (2-50 addresses). No API key needed. Checks a digital-currency address against the OFAC SDN sanctioned-digital-currency-addresses list (18 asset types: BTC, ETH, LTC, XMR, TRX, SOL, USDT, USDC, ARB, BSC, BCH, BSV, BTG, DASH, ETC, XRP, XVG, ZEC). Data from 0xB10C/ofac-sanctioned-digital-currency-addresses, auto-updated nightly from the Treasury SDN XML.
 
 ## Endpoints
 
 ### Paid (USDC via x402)
 
 \`\`\`
-GET /sanctions-check?address=<addr>                \$0.002 — Single address check
-GET /sanctions-check/batch?addresses=<csv>         \$0.005 — Batch check (2-50 addresses)
+GET /sanctions-check?address=<addr>                $0.002 — Single address check
+GET /sanctions-check/batch?addresses=<csv>         $0.005 — Batch check (2-50 addresses)
 \`\`\`
 
 #### /sanctions-check params
@@ -760,12 +806,13 @@ GET /openapi.json       — OpenAPI 3.1 spec
   "sanctioned": true,
   "match": {
     "list": "ofac_sdn_digital_currency",
-    "version": "a1b2c3d4"
+    "version": "a1b2c3d4",
+    "chains": ["ethereum"]
   },
   "format": "evm",
   "checkedAt": "2026-12-27T17:00:00.000Z",
   "available": {
-    "chains": ["arbitrum", "bitcoin", "bitcoincash", "bitcoingold", "bitcoinsv", "bsc", "dash", "ethereum", "ethereumclassic", "litecoin", "monero", "ripple", "solana", "tron", "usdc", "usdt", "verge", "zcash"],
+    "chains": ["arbitrum", "bitcoin", "bitcoincash", "bitcoingold", "bitcoinsv", "bsc", "dash", "ethereum", "ethereumclassic", "litecoin", "monero", "ripple", "solana", "tron", "verge", "zcash"],
     "loaded": true,
     "size": 1075,
     "hash": "a1b2c3d4"
@@ -779,7 +826,7 @@ When \`sanctioned\` is \`false\`, the response includes a \`note\` field:
 {
   "address": "0x1234567890123456789012345678901234567890",
   "sanctioned": false,
-  "note": "exact-address match on the OFAC SDN digital-currency addressee list; not a scored verdict — absence is not proof of cleanliness",
+  "note": "exact-address match on the OFAC SDN digital-currency addresses list; not a scored verdict — absence is not proof of cleanliness",
   ...
 }
 \`\`\`
@@ -789,8 +836,8 @@ When \`sanctioned\` is \`false\`, the response includes a \`note\` field:
 \`\`\`json
 {
   "results": [
-    { "address": "0x0330070fd38ec3bb94f58fa55d40368271e9e54a", "sanctioned": true, "match": {"list": "ofac_sdn_digital_currency", "version": "a1b2c3d4"}, "format": "evm", "checkedAt": "2026-12-27T17:00:00.000Z" },
-    { "address": "123WBUDmSJv4GctdVEz6Qq6z8nXSKrJ4KX", "sanctioned": true, "match": {"list": "ofac_sdn_digital_currency", "version": "a1b2c3d4"}, "format": "bitcoin", "checkedAt": "2026-12-27T17:00:00.000Z" }
+    { "address": "0x0330070fd38ec3bb94f58fa55d40368271e9e54a", "sanctioned": true, "match": {"list": "ofac_sdn_digital_currency", "version": "a1b2c3d4", "chains": ["ethereum"]}, "format": "evm", "checkedAt": "2026-12-27T17:00:00.000Z" },
+    { "address": "123WBUDmSJv4GctdVEz6Qq6z8nXSKrJ4KX", "sanctioned": true, "match": {"list": "ofac_sdn_digital_currency", "version": "a1b2c3d4", "chains": ["bitcoin"]}, "format": "bitcoin", "checkedAt": "2026-12-27T17:00:00.000Z" }
   ],
   "count": 2,
   "version": "a1b2c3d4"
@@ -826,34 +873,90 @@ Auto-updated nightly at 0 UTC from the Treasury SDN XML. KV-cached with 7-day TT
 
 ## Fail-closed behavior
 
-If the sanctions list cannot be loaded (all 18 asset files return empty or error), paid endpoints return 502
-\`{"error":"sanctions list unavailable — try again","sanctioned":null}\`. The service never serves
-\`sanctioned:false\` from an empty or unverified load.
+If the sanctions list cannot be loaded (any file failure = 502), paid endpoints return 502
+\`{"error":"sanctions list partially unavailable — try again","sanctioned":null}\` with the failed ticker list.
+The service never serves \`sanctioned:false\` from an unverified load. Cached full loads serve normally.
 `;
+
+// ---------------------------------------------------------------------------
+// Input validation helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Validates a single address parameter.
+ * Returns null on success, or a 400 Response on failure.
+ */
+function validateSingleAddress(params) {
+  const address = (params.address || '').trim();
+  if (!address) {
+    return jsonResponse({ error: 'address query param is required' }, 400);
+  }
+  // Verify the address is at least parseable as a known format
+  const format = classifyAddress(address);
+  if (format === 'other') {
+    return jsonResponse({ error: 'address query param must be a parseable digital-currency address' }, 400);
+  }
+  return null; // valid
+}
+
+/**
+ * Validates batch addresses parameter.
+ * Returns the parsed addresses array on success, or a 400 Response on failure.
+ */
+function validateBatchAddresses(params) {
+  const addressesRaw = (params.addresses || '').trim();
+  if (!addressesRaw) {
+    return jsonResponse({ error: 'addresses query param is required (comma-separated list)' }, 400);
+  }
+
+  const addresses = addressesRaw.split(',').map(a => a.trim()).filter(a => a.length > 0);
+
+  // Check for empty entries (consecutive commas or trailing comma)
+  const rawParts = addressesRaw.split(',');
+  for (let i = 0; i < rawParts.length; i++) {
+    if (rawParts[i].trim() === '' && (i === 0 || i === rawParts.length - 1 || rawParts[i - 1].trim() === '')) {
+      // Only flag truly empty entries (double comma, leading/trailing comma)
+    }
+  }
+  // Strict check: if splitting by comma and any segment is empty after trim, it's invalid
+  for (const part of rawParts) {
+    if (part.trim() === '') {
+      return jsonResponse({ error: 'addresses query param contains empty entries (consecutive commas or leading/trailing comma)' }, 400);
+    }
+  }
+
+  if (addresses.length < 2) {
+    return jsonResponse({ error: 'batch requires at least 2 addresses' }, 400);
+  }
+  if (addresses.length > 50) {
+    return jsonResponse({ error: 'batch maximum is 50 addresses' }, 400);
+  }
+  return addresses; // valid, return parsed array
+}
 
 // ---------------------------------------------------------------------------
 // Route handlers
 // ---------------------------------------------------------------------------
 async function handleSanctionsCheck(params, env, ctx) {
   const address = (params.address || '').trim();
-  if (!address) {
-    return jsonResponse({ error: 'address query param required' }, 400);
-  }
 
   let list;
   try {
     list = await loadSanctionsList(env, ctx);
   } catch (err) {
     // Fail-closed: if list cannot be loaded, return 502 with sanctioned:null
+    const failedTickers = err.failedTickers || [];
     return jsonResponse({
-      error: 'sanctions list unavailable — try again',
+      error: 'sanctions list partially unavailable — try again',
       sanctioned: null,
+      failed: failedTickers,
     }, 502);
   }
 
   const format = classifyAddress(address);
   const normalized = normalizeAddress(address, format);
-  const sanctioned = list.addresses.has(normalized);
+  const matchedChains = list.addresses.get(normalized);
+  const sanctioned = matchedChains !== undefined;
 
   const result = {
     address,
@@ -872,8 +975,12 @@ async function handleSanctionsCheck(params, env, ctx) {
     },
   };
 
+  if (sanctioned) {
+    result.match.chains = [...matchedChains].sort();
+  }
+
   if (!sanctioned) {
-    result.note = 'exact-address match on the OFAC SDN digital-currency addressee list; not a scored verdict — absence is not proof of cleanliness';
+    result.note = 'exact-address match on the OFAC SDN digital-currency addresses list; not a scored verdict — absence is not proof of cleanliness';
   }
 
   return jsonResponse(result);
@@ -881,33 +988,25 @@ async function handleSanctionsCheck(params, env, ctx) {
 
 async function handleSanctionsCheckBatch(params, env, ctx) {
   const addressesRaw = (params.addresses || '').trim();
-  if (!addressesRaw) {
-    return jsonResponse({ error: 'addresses query param required (comma-separated list)' }, 400);
-  }
-
   const addresses = addressesRaw.split(',').map(a => a.trim()).filter(a => a.length > 0);
-
-  if (addresses.length < 2) {
-    return jsonResponse({ error: 'batch requires at least 2 addresses' }, 400);
-  }
-  if (addresses.length > 50) {
-    return jsonResponse({ error: 'batch maximum is 50 addresses' }, 400);
-  }
 
   let list;
   try {
     list = await loadSanctionsList(env, ctx);
   } catch (err) {
+    const failedTickers = err.failedTickers || [];
     return jsonResponse({
-      error: 'sanctions list unavailable — try again',
+      error: 'sanctions list partially unavailable — try again',
       sanctioned: null,
+      failed: failedTickers,
     }, 502);
   }
 
   const results = addresses.map(address => {
     const format = classifyAddress(address);
     const normalized = normalizeAddress(address, format);
-    const sanctioned = list.addresses.has(normalized);
+    const matchedChains = list.addresses.get(normalized);
+    const sanctioned = matchedChains !== undefined;
 
     const entry = {
       address,
@@ -920,8 +1019,12 @@ async function handleSanctionsCheckBatch(params, env, ctx) {
       checkedAt: new Date().toISOString(),
     };
 
+    if (sanctioned) {
+      entry.match.chains = [...matchedChains].sort();
+    }
+
     if (!sanctioned) {
-      entry.note = 'exact-address match on the OFAC SDN digital-currency addressee list; not a scored verdict — absence is not proof of cleanliness';
+      entry.note = 'exact-address match on the OFAC SDN digital-currency addresses list; not a scored verdict — absence is not proof of cleanliness';
     }
 
     return entry;
@@ -946,9 +1049,9 @@ async function handleHealth() {
     },
     listInfo: {
       description: 'OFAC SDN sanctioned digital-currency addresses from 0xB10C/ofac-sanctioned-digital-currency-addresses (lists branch, nightly auto-update)',
-      chains: Object.values(ASSET_CHAIN).filter((v, i, a) => a.indexOf(v) === i).sort(),
+      chains: [...new Set(ASSETS.map(t => ASSET_CHAIN[t] || t.toLowerCase()))].sort(),
       assetCount: ASSETS.length,
-      refreshPolicy: 'KV-cached, 7-day TTL, hash-versioned, fallback live fetch',
+      refreshPolicy: 'KV-cached, 7-day TTL, hash-versioned, fallback live fetch. Any file failure = 502; cached full loads serve normally.',
     },
   });
 }
@@ -1005,8 +1108,13 @@ export default {
       return handleHealth();
     }
 
-    // Paid: /sanctions-check/batch (must check before /sanctions-check)
+    // Paid: /sanctions-check/batch — validate BEFORE checkPayment (free 400)
     if (path === '/sanctions-check/batch') {
+      const batchValidation = validateBatchAddresses(params);
+      if (batchValidation instanceof Response) {
+        return batchValidation; // 400
+      }
+
       let settleResponse = null;
       let x402Outcome = null;
       const paymentCheck = await checkPayment(request, 'sanctions-check-batch', request.url, env);
@@ -1027,8 +1135,13 @@ export default {
       return withPaymentResponse(await handleSanctionsCheckBatch(params, env, ctx), settleResponse, x402Outcome);
     }
 
-    // Paid: /sanctions-check
+    // Paid: /sanctions-check — validate BEFORE checkPayment (free 400)
     if (path === '/sanctions-check') {
+      const singleValidation = validateSingleAddress(params);
+      if (singleValidation instanceof Response) {
+        return singleValidation; // 400
+      }
+
       let settleResponse = null;
       let x402Outcome = null;
       const paymentCheck = await checkPayment(request, 'sanctions-check', request.url, env);

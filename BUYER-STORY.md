@@ -2,7 +2,7 @@
 
 ## What This Does
 
-A compliance agent (or a developer building compliance tooling) screens a payment destination address against the OFAC SDN digital-currency address list before sending funds. The API checks one address ($0.002) or a batch of 2–50 addresses ($0.005) and returns a deterministic exact-match verdict — is this exact address on the OFAC SDN list or not?
+A compliance agent (or a developer building compliance tooling) screens a payment destination address against the OFAC SDN digital-currency address list before sending funds. The API checks one address ($0.002) or a batch of 2–50 addresses ($0.005) and returns a deterministic exact-match verdict with chain provenance — is this exact address on the OFAC SDN list or not?
 
 Two routes:
 - `GET /sanctions-check?address=<addr>` — single address, $0.002
@@ -48,4 +48,4 @@ This is an exact-address match against the OFAC SDN list. It is NOT:
 
 **Absence is not proof of cleanliness.** Always use this as one component of a broader compliance program.
 
-Every `sanctioned: false` response carries a note field restating this.
+Every `sanctioned: false` response carries a note field restating this. Responses include chain provenance (`match.chains` array listing which asset lists matched).

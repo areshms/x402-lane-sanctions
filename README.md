@@ -17,13 +17,13 @@ Coverage: 18 asset types — ARB, BCH, BSC, BSV, BTG, DASH, ETC, ETH, LTC, SOL, 
 - **Fallback live fetch**: if KV is cold or a read fails, the worker fetches all 18 asset files live from GitHub raw CDN.
 - **Optional GH_TOKEN**: if set as a worker secret, used in GitHub raw fetches to lift rate caps (not set in this deployment — tokenless raw fetch works for typical traffic).
 
-## Fail-Closed Behavior
+|## Fail-Closed Behavior
 
-If the sanctions list cannot be loaded (all 18 asset files return empty or error), paid endpoints return:
+If the sanctions list cannot be loaded (any file failure = 502), paid endpoints return:
 ```json
-{"error": "sanctions list unavailable — try again", "sanctioned": null}
+{"error": "sanctions list partially unavailable — try again", "sanctioned": null, "failed": ["TICKER", "..."]}
 ```
-The service never serves `sanctioned: false` from an empty or unverified load.
+The service never serves `sanctioned: false` from an unverified load. Cached full loads serve normally.
 
 ## Exact-Match Semantics
 
